@@ -1,4 +1,3 @@
-"""Task 5: GRPO on top of the SFT model with a fresh LoRA, metrics logged to wandb."""
 
 import gc
 import itertools
@@ -50,7 +49,7 @@ def make_batch(seqs, pad_id, device="cuda"):
 
 
 def train(dataset, model_path=SFT, stop=None, beta=0.04, temperature=1.0, std_norm=True,
-          r=16, alpha=32, lr=3e-5, G=8, B=8, micro_bs=2, eps=0.2, steps=200,
+          r=16, alpha=32, lr=1e-4, G=8, B=8, micro_bs=2, eps=0.2, steps=80,
           eval_every=25, n_eval=200, run_name="task5-grpo", adapter_dir="adapters/grpo"):
     torch.manual_seed(0)
     llm = make_llm(model_path, gpu_memory_utilization=0.3, max_lora_rank=r)
@@ -90,7 +89,6 @@ def train(dataset, model_path=SFT, stop=None, beta=0.04, temperature=1.0, std_no
         if step == steps:
             break
 
-        # ---- rollouts: sample groups until B of them have a non-zero advantage ----
         groups, stats = [], []
         while len(groups) < B:
             batch = rl.select([next(order) for _ in range(B)])

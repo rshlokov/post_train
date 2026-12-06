@@ -50,9 +50,10 @@ def make_batch(seqs, pad_id, device="cuda"):
 
 def train(dataset, model_path=SFT, stop=None, beta=0.04, temperature=1.0, std_norm=True,
           r=16, alpha=32, lr=1e-4, G=8, B=8, micro_bs=2, eps=0.2, steps=80,
-          eval_every=25, n_eval=200, run_name="task5-grpo", adapter_dir="adapters/grpo"):
+          eval_every=25, n_eval=200, run_name="task5-grpo", adapter_dir="adapters/grpo",
+          gpu_mem=0.35):
     torch.manual_seed(0)
-    llm = make_llm(model_path, gpu_memory_utilization=0.3, max_lora_rank=r)
+    llm = make_llm(model_path, gpu_memory_utilization=gpu_mem, max_lora_rank=r)
 
     tok = AutoTokenizer.from_pretrained(model_path)
     model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype=torch.float32).cuda()
@@ -70,7 +71,7 @@ def train(dataset, model_path=SFT, stop=None, beta=0.04, temperature=1.0, std_no
 
     run = wandb.init(project="hw4-post-train", name=run_name, config=dict(
         model=model_path, beta=beta, temperature=temperature, std_norm=std_norm,
-        r=r, alpha=alpha, lr=lr, G=G, B=B, eps=eps, steps=steps))
+        r=r, alpha=alpha, lr=lr, G=G, B=B, eps=eps, steps=steps, gpu_mem=gpu_mem))
 
     def save_adapter():
         return save_lora_for_vllm({n: (m.A, m.B) for n, m in loras.items()}, adapter_dir,
@@ -111,33 +112,48 @@ def train(dataset, model_path=SFT, stop=None, beta=0.04, temperature=1.0, std_no
         # ---- one policy update on the collected batch ----
         n_tok = sum(len(c) for _, c, _ in seqs)
         kl_sum, loss_sum = 0.0, 0.0
-        for i in range(0, len(seqs), micro_bs):
-            ids, mask, comp, adv = make_batch(seqs[i:i + micro_bs], tok.pad_token_id)
-            with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
-                set_lora_scale(loras, 0.0)  # LoRA off = reference (SFT) policy
-                ref = token_logprobs(model, ids, mask)
-                set_lora_scale(loras, alpha / r)
-            with torch.autocast("cuda", dtype=torch.float16):
-                logp = token_logprobs(model, ids, mask)
-            # one update per batch, so pi_old = pi_theta at this point: ratio == 1, but its gradient is right
-            ratio = torch.exp(logp - logp.detach())
-            pg = torch.min(ratio * adv, ratio.clamp(1 - eps, 1 + eps) * adv)
-            kl = torch.exp(ref - logp) - (ref - logp) - 1
-            loss = -((pg - beta * kl) * comp).sum() / n_tok
-            scaler.scale(loss).backward()
-            kl_sum += (kl * comp).sum().item()
-            loss_sum += loss.item()
+        oom = False
+        try:
+            for i in range(0, len(seqs), micro_bs):
+                ids, mask, comp, adv = make_batch(seqs[i:i + micro_bs], tok.pad_token_id)
+                with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
+                    set_lora_scale(loras, 0.0)  # LoRA off = reference (SFT) policy
+                    ref = token_logprobs(model, ids, mask)
+                    set_lora_scale(loras, alpha / r)
+                with torch.autocast("cuda", dtype=torch.float16):
+                    logp = token_logprobs(model, ids, mask)
+                # one update per batch, so pi_old = pi_theta at this point: ratio == 1, but its gradient is right
+                ratio = torch.exp(logp - logp.detach())
+                pg = torch.min(ratio * adv, ratio.clamp(1 - eps, 1 + eps) * adv)
+                kl = torch.exp(ref - logp) - (ref - logp) - 1
+                loss = -((pg - beta * kl) * comp).sum() / n_tok
+                scaler.scale(loss).backward()
+                kl_sum += (kl * comp).sum().item()
+                loss_sum += loss.item()
+        except torch.OutOfMemoryError:
+            oom = True
 
-        scaler.unscale_(opt)
-        torch.nn.utils.clip_grad_norm_(params, 1.0)
-        scaler.step(opt)
-        scaler.update()
-        opt.zero_grad(set_to_none=True)
+        logs = {"train/oom_skipped": int(oom)}
+        if oom:
+            # Drop this batch instead of crashing the run. Cleanup is done outside `except`,
+            # because the exception's traceback keeps the failed pass's tensors alive until it ends.
+            set_lora_scale(loras, alpha / r)  # the error may have hit while LoRA was switched off
+            opt.zero_grad(set_to_none=True)
+            ids = mask = comp = adv = ref = logp = ratio = pg = kl = loss = None
+            free_gpu()
+            print(f"step {step}: out of memory, batch skipped")
+        else:
+            scaler.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(params, 1.0)
+            scaler.step(opt)
+            scaler.update()
+            opt.zero_grad(set_to_none=True)
+            logs.update({"train/kl": kl_sum / n_tok, "train/loss": loss_sum})
 
         s = np.array(stats, dtype=np.float64).mean(0)
-        run.log({"train/reward": s[0], "train/frac_all_correct": s[1], "train/frac_all_wrong": s[2],
-                 "train/format_ok": s[3], "train/accuracy": s[4], "train/mean_length": s[5],
-                 "train/kl": kl_sum / n_tok, "train/loss": loss_sum}, step=step)
+        logs.update({"train/reward": s[0], "train/frac_all_correct": s[1], "train/frac_all_wrong": s[2],
+                     "train/format_ok": s[3], "train/accuracy": s[4], "train/mean_length": s[5]})
+        run.log(logs, step=step)
 
     path = save_adapter()
     run.finish()
